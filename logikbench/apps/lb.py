@@ -1016,7 +1016,9 @@ def resolve_pnr_tokens(args):
     tokens = []
     for t in args.target:
         if t in _SYN_PDKS:
-            tokens.append(f"sc_{t}")
+            netlist = getattr(args, "netlist", "yosys")
+            tool = "sc" if netlist == "yosys" else f"sc-{netlist}"
+            tokens.append(f"{tool}_{t}")
         elif t in fpga_parts:
             sys.exit(f"error: FPGA place-and-route for '{t}' is not wired yet "
                      "(needs the Logik flow: pip install logik logiklib)")
@@ -1121,6 +1123,10 @@ LogikBench commandline runner.
     add_selection_args(pnr_p)
     pnr_p.add_argument('--tool', default="openroad", choices=["openroad"],
                        help="Place-and-route engine (default: openroad)")
+    pnr_p.add_argument('--netlist', default="yosys", choices=["yosys", "lhd"],
+                       help="Which `lb syn --tool` netlist to place and route "
+                            "(default: yosys). Both go through the same P&R "
+                            "flow; lhd writes its own sc-lhd_<pdk> results.")
     pnr_p.add_argument('--clk', type=float, default=None, metavar="PERIOD",
                        help="Clock period in ns for P&R timing (default: each "
                             "PDK's tech.tcl)")

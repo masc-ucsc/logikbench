@@ -99,6 +99,8 @@ _LBFLOW_PDKS = list(_SC_PDKS)
 #   yosys_<pdk>  -> lbflow: yosys synthesis + OpenSTA timing (no P&R)
 #   tardigrade_<pdk> -> lbflow with tardigrade as the synthesis mapper
 SC_TARGETS = [f"sc_{pdk}" for pdk in _SC_PDKS]
+# sc-lhd_<pdk> -> the same SC asicflow P&R, started from the LiveHD netlist
+SC_LHD_TARGETS = [f"sc-lhd_{pdk}" for pdk in _SC_PDKS]
 YOSYS_TARGETS = [f"yosys_{pdk}" for pdk in _LBFLOW_PDKS]
 TARDIGRADE_TARGETS = [f"tardigrade_{pdk}" for pdk in _LBFLOW_PDKS]
 LHD_TARGETS = [f"lhd_{pdk}" for pdk in _LBFLOW_PDKS]
@@ -271,19 +273,46 @@ def _bench_sdc(design):
     return files[0] if files else ""
 
 
-def _lhd_delay_ps(pdk, clk_ns):
-    """Use the same literal default clock as the PDK SDC, or lb --clk (ns)."""
-    if clk_ns is None:
-        with open(_tech_tcl(pdk)) as stream:
-            match = re.search(r"^\s*set\s+LB_CLK_NS\s+([0-9.eE+-]+)\s*(?:#.*)?$",
-                              stream.read(), re.MULTILINE)
-        if not match:
-            raise ValueError(f"{pdk} has no literal LB_CLK_NS default; supply --clk in ns")
-        clk_ns = float(match.group(1))
-    if not math.isfinite(clk_ns) or clk_ns <= 0:
-        raise ValueError("LHD mapping clock must be a positive finite period in ns")
-    # LiveHD's ABC delay option is always ps, even with a ns-unit Liberty.
-    return f"{clk_ns * 1000:g}"
+def _lhd_delay_ps():
+    """The mapper delay target (ps): the same -D the yosys recipe gives abc.
+
+    tools/yosys/scripts/asic/synthesis_asic.tcl maps with 'abc -D 1' (and
+    upsize/dnsize -D 1), a target below any achievable period, so its mapping
+    is fully delay-driven whatever the clock. LiveHD maps against the same
+    target so both mappers chase the same objective; the clock itself still
+    reaches LiveHD through the shared SDC (synth.sdc), as it reaches OpenSTA.
+    """
+    script = os.path.join(os.path.dirname(__file__), "tools", "yosys",
+                          "scripts", "asic", "synthesis_asic.tcl")
+    with open(script) as stream:
+        match = re.search(r"^\s*yosys\s+abc\s+.*?-D\s+([0-9.eE+]+)",
+                          stream.read(), re.MULTILINE)
+    if not match:
+        raise ValueError(f"{script} has no 'yosys abc ... -D <ps>' target")
+    delay = float(match.group(1))
+    if not math.isfinite(delay) or delay <= 0:
+        raise ValueError("the yosys abc -D target must be a positive finite ps value")
+    return f"{delay:g}"
+
+
+def _lhd_io_load_ff(pdk, liberties):
+    """The SDC output load (tech.tcl LB_LOAD) in fF for LiveHD synth.io_load.
+
+    LB_LOAD is stated in the PDK Liberty's capacitance unit; OpenSTA applies it
+    with set_load. LiveHD's synth.io_load is in fF, so it is scaled by the
+    capacitive_load_unit of the mapping Liberty. Without it LiveHD maps against
+    its own default output load and not the one the shared STA measures.
+    """
+    from logikbench.tools.lhd.liberty import _read, _units
+    with open(_tech_tcl(pdk)) as stream:
+        match = re.search(r"^\s*set\s+LB_LOAD\s+([0-9.eE+-]+)",
+                          stream.read(), re.MULTILINE)
+    if not match or not liberties:
+        return ""
+    unit = _units(_read(liberties[0])).get("capacitance")
+    if not unit:
+        return ""
+    return f"{float(match.group(1)) * unit / 1e-15:g}"
 
 
 def _write_sc_wrapper(builddir, name, target, clk_ns, bench_sdc):
@@ -386,7 +415,14 @@ def _run_lbflow(design, target, options, builddir, quiet, start, stop, timeout,
         synvar("pdk", _SC_MODULE[pdk][:-len("_demo")])
     elif tool == "lhd":
         synvar("pdk", pdk)
-        synvar("delay_ps", _lhd_delay_ps(pdk, clk_ns))
+        synvar("delay_ps", _lhd_delay_ps())
+        synvar("io_load_ff",
+               _lhd_io_load_ff(pdk, _mapping_liberties(proj)))
+        # The SDC wrapper the shared OpenSTA node reads: LiveHD maps against the
+        # same clocks, I/O delays, input driver and output load.
+        sdc = design.get_file(fileset="lbsdc")
+        if sdc:
+            synvar("sdc", os.path.abspath(str(sdc[0])))
         synvar("library_cache", os.path.abspath(os.path.dirname(builddir)))
         synvar("opensta_netlist", True)
         synvar("macrolib", _macro_liberties(proj))
@@ -428,9 +464,9 @@ def _run_lhd_default(design, options, builddir, quiet, start, stop, timeout,
 
 
 def _ensure_synth_netlist(design, pdk, group, cache_root, quiet, timeout,
-                          clk_ns):
-    """Return the cached yosys netlist for (design, pdk), synthesizing it first
-    on a cache miss.
+                          clk_ns, synth="yosys"):
+    """Return the cached 'synth' (yosys or lhd) netlist for (design, pdk),
+    synthesizing it first on a cache miss.
 
     lb pnr and lb sta both start from the netlist that lb syn produces. A miss
     usually just means syn has not run yet, so instead of erroring we run the
@@ -439,7 +475,7 @@ def _ensure_synth_netlist(design, pdk, group, cache_root, quiet, timeout,
     synthesis builds in the yosys target tree, not the caller's pnr/sta tree,
     so the two never share a job directory.
     """
-    syn_token = f"yosys_{pdk}"
+    syn_token = f"{synth}_{pdk}"
     netlist = read_netlist_cache(cache_root, syn_token, group, design.name,
                                  design)
     if netlist is not None:
@@ -464,31 +500,54 @@ def _ensure_synth_netlist(design, pdk, group, cache_root, quiet, timeout,
                               design)
 
 
+def _stage_netlist(netlist, design, builddir):
+    """Return the cached netlist under the name the OpenROAD tasks read.
+
+    The cache keys a netlist by benchmark name (<name>.vg), but the import node
+    passes the file on by its basename and the OpenROAD tasks read
+    inputs/<topmodule>.vg. A benchmark whose top module differs from its name
+    (e.g. fsm, top parametric_fsm_benchmark) would find no input, so copy it to
+    <builddir>/<name>/<topmodule>.vg.
+    """
+    top = design.get_topmodule("rtl")
+    if os.path.basename(netlist) == f"{top}.vg":
+        return os.path.abspath(netlist)
+    staged = os.path.abspath(os.path.join(builddir, design.name, f"{top}.vg"))
+    os.makedirs(os.path.dirname(staged), exist_ok=True)
+    shutil.copyfile(netlist, staged)
+    return staged
+
+
 def _run_scflow(design, target, group, cache_root, builddir, quiet, start, stop,
                 timeout, clk_ns=None, lintonly=False):
     """`lb pnr` ASIC path: place-and-route a *cached* synthesized netlist through
     OpenROAD (asicflow backend, floorplan -> detailed route). No synthesis: the
     netlist comes from `lb syn` (default: the yosys netlist), and is synthesized
-    inline on a cache miss. 'target' is 'sc_<pdk>'; the cache lives at
-    <cache_root>/netlists/yosys_<pdk>/<group>/<name>.vg."""
-    pdk = target.split("_", 1)[1]
-    # start from lb syn's cached netlist (yosys by default); synthesize on a miss
+    inline on a cache miss. 'target' is 'sc_<pdk>' (the yosys netlist) or
+    'sc-lhd_<pdk>' (the LiveHD netlist); the cache lives at
+    <cache_root>/netlists/<synth>_<pdk>/<group>/<name>.vg. Both netlists go
+    through the identical P&R flow and settings."""
+    tool, pdk = target.split("_", 1)
+    synth = "lhd" if tool == "sc-lhd" else "yosys"
+    # start from lb syn's cached netlist; synthesize on a miss
     netlist = _ensure_synth_netlist(design, pdk, group, cache_root, quiet,
-                                    timeout, clk_ns)
+                                    timeout, clk_ns, synth=synth)
 
     proj = _setup_asic_project(design, _SC_MODULE[pdk], builddir, quiet,
                                timeout, clk_ns)
     proj.set_flow(ASICPnR())
     # feed the cached netlist to the import entry node (ImportFilesTask)
     proj.set("tool", "builtin", "task", "importfiles", "var", "file",
-             os.path.abspath(netlist))
+             _stage_netlist(netlist, design, builddir))
     # LogikBench designs are IO-dominated (wide buses, tiny logic), so the
     # demo's 40%-utilization die can't fit the pins on its perimeter. Grow the
-    # die with a low utilization and halve the default 2-track pin spacing; the
-    # two together give enough perimeter slots for these pin-heavy designs.
+    # die with a low utilization. Keep the default 2-track pin spacing: pins on
+    # adjacent tracks break the asap7 M4/M5 end-of-line keepout between pin
+    # shapes, which detailed route cannot repair (mux: 1105 DRCs after 31
+    # iterations with 1 track, 0 after 7 iterations with 2).
     proj.constraint.area.set_density(10)
     proj.set("tool", "openroad", "task", "pin_placement", "var",
-             "ppl_arguments", ["-min_distance", "1", "-min_distance_in_tracks"])
+             "ppl_arguments", ["-min_distance", "2", "-min_distance_in_tracks"])
     _set_range(proj, start, stop)
     proj.run()
     if not quiet:
@@ -509,7 +568,7 @@ def _run_sta(design, target, group, cache_root, builddir, quiet, start, stop,
                                timeout, clk_ns)
     proj.set_flow(ASICSta())
     proj.set("tool", "builtin", "task", "importfiles", "var", "file",
-             os.path.abspath(netlist))
+             _stage_netlist(netlist, design, builddir))
     _set_range(proj, start, stop)
     proj.run()
     if not quiet:

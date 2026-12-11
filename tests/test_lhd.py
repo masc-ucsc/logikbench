@@ -454,14 +454,10 @@ def test_explicit_options_replace_canonical_default_aliases():
     assert base[2] == "pass.color.max_gate=30000"
 
 
-def test_mapping_delay_uses_pdk_clock_and_cli_override():
+def test_mapping_delay_matches_yosys_abc_target():
     from logikbench.asic import _lhd_delay_ps
-    assert _lhd_delay_ps("asap7", None) == "200"
-    assert _lhd_delay_ps("sky130", None) == "500"
-    assert _lhd_delay_ps("asap7", 0.4) == "400"
-    assert _lhd_delay_ps("sky130", 20) == "20000"
-    with pytest.raises(ValueError, match="positive finite"):
-        _lhd_delay_ps("asap7", 0)
+    # synthesis_asic.tcl maps with 'abc -D 1'; LiveHD chases the same target.
+    assert _lhd_delay_ps() == "1"
 
 
 def test_merge_macro_physical_units(tmp_path):
@@ -509,3 +505,34 @@ def test_merge_macro_physical_units(tmp_path):
     capacitances = [float(value) for value in re.findall(r'\bcapacitance\s*:\s*([0-9.e+-]+)', output)]
     assert capacitances == pytest.approx([3, 500])
     assert 'area : 8' in output
+
+
+def test_pnr_netlist_selects_the_synthesis_token():
+    from argparse import Namespace
+    from logikbench.apps.lb import resolve_pnr_tokens
+    assert resolve_pnr_tokens(Namespace(target=["asap7"])) == ["sc_asap7"]
+    assert resolve_pnr_tokens(Namespace(target=["asap7"], netlist="yosys")) == ["sc_asap7"]
+    assert resolve_pnr_tokens(Namespace(target=["asap7"], netlist="lhd")) == ["sc-lhd_asap7"]
+
+
+def test_stage_netlist_names_it_after_the_top_module(tmp_path):
+    from logikbench.asic import _stage_netlist
+
+    class Design:
+        name = "fsm"
+
+        def get_topmodule(self, fileset):
+            assert fileset == "rtl"
+            return "parametric_fsm_benchmark"
+
+    cached = tmp_path / "fsm.vg"
+    cached.write_text("module parametric_fsm_benchmark(); endmodule\n")
+    staged = _stage_netlist(str(cached), Design(), str(tmp_path / "build"))
+    assert staged.endswith("build/fsm/parametric_fsm_benchmark.vg")
+    assert open(staged).read() == cached.read_text()
+
+    class Same(Design):
+        def get_topmodule(self, fileset):
+            return "fsm"
+
+    assert _stage_netlist(str(cached), Same(), str(tmp_path / "b2")) == str(cached)

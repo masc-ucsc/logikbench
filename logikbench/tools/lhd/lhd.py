@@ -86,6 +86,10 @@ class Synthesis(LHDTask):
         self.add_parameter("library_cache", "str", "shared absolute library cache root", "")
         self.add_parameter("pdk", "str", "LogikBench PDK token selecting synthesis defaults", "")
         self.add_parameter("delay_ps", "str", "ABC delay target in picoseconds from the PDK clock", "")
+        self.add_parameter("sdc", "str",
+                           "the SDC of the shared STA, for LiveHD's timing-driven steps", "")
+        self.add_parameter("io_load_ff", "str",
+                           "output-port load in fF (the SDC set_load of the shared STA)", "")
         self.add_parameter("macrolib", "[str]", "hard-macro Liberty declarations", [])
         self.add_parameter(
             "dontuse", "[str]",
@@ -171,14 +175,26 @@ class Synthesis(LHDTask):
             # Keep compiler optimization defaults identical across PDKs.
             opts += synthesis_settings(self.get("var", "pdk"))
             if self.get("var", "delay_ps"):
-                opts += ["--set", "pass.abc.delay=" + self.get("var", "delay_ps")]
-        if self.get("var", "macrolib") or self.get("var", "blackbox"):
+                # The mapper delay target (ps), the same -D the yosys abc gets.
+                opts += ["--set", "synth.delay=" + self.get("var", "delay_ps")]
+            if self.get("var", "sdc"):
+                opts += ["--set", "synth.sdc=" + self.get("var", "sdc")]
+            if self.get("var", "io_load_ff"):
+                opts += ["--set", "synth.io_load=" + self.get("var", "io_load_ff")]
+            # Inferred arrays fold to flops, as Yosys's memory_map does. Explicit
+            # macro instances (the lambdalib fakeram aliases) stay black boxes in
+            # both mappers through macrolib.
+            opts += ["--set", "synth.memory=flops"]
+        # Hard macros need no reader switch: synth.liberty (analysis.lib)
+        # carries the macro cells, and the Slang reader binds an instance of
+        # a Liberty RAM cell as an opaque macro, as Yosys's read_liberty -lib
+        # does. lhd synth only accepts the Slang reader.
+        if self.get("var", "blackbox"):
             # These readers preserve declared opaque instances through LGraph.
             opts[opts.index("--reader") + 1] = "yosys"
             if self.get("var", "macrolib"):
                 opts += ["--set", "compile.yosys.macrolib=macros.lib"]
-            if self.get("var", "blackbox"):
-                opts += ["--set", "compile.yosys.blackbox=" + "\x1f".join(self.get("var", "blackbox"))]
+            opts += ["--set", "compile.yosys.blackbox=" + "\x1f".join(self.get("var", "blackbox"))]
         options = self.get("var", "options")
         raw_options = []
         if options:

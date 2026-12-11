@@ -37,7 +37,7 @@ from logikbench.fpga import FPGA_TARGETS
 __all__ = [
     "FPGA_METRICS", "ASIC_METRICS", "STEPS",
     "FPGA_TARGETS", "SC_TARGETS", "YOSYS_TARGETS", "TARDIGRADE_TARGETS",
-    "LHD_TARGETS",
+    "LHD_TARGETS", "SC_LHD_TARGETS",
     "STA_TARGETS", "TARGETS",
     "run_one", "run_task", "read_metrics", "read_asic_metrics",
     "read_tool_var", "read_flow_tools", "read_metric_units",
@@ -64,6 +64,7 @@ def variant_combos(design):
 #   TARDIGRADE_TARGETS  'tardigrade_<pdk>' -> lbflow: tardigrade synth + STA
 # yosys and tardigrade run the same lbflow path; they differ only in the mapper.
 SC_TARGETS = list(asic.SC_TARGETS)
+SC_LHD_TARGETS = list(asic.SC_LHD_TARGETS)  # SC P&R of the LiveHD netlist
 YOSYS_TARGETS = list(asic.YOSYS_TARGETS)
 TARDIGRADE_TARGETS = list(asic.TARDIGRADE_TARGETS)
 LHD_TARGETS = list(asic.LHD_TARGETS)
@@ -71,7 +72,7 @@ STA_TARGETS = list(asic.STA_TARGETS)  # 'sta_<pdk>' -> OpenSTA on cached netlist
 
 # all valid --target values, all '<tool>_<part>': FPGA '<vendor>_<part>', then
 # the ASIC sets (sc asicflow, yosys lbflow, tardigrade lbflow, sta).
-TARGETS = (list(fpga.FPGA_TARGETS) + SC_TARGETS + YOSYS_TARGETS
+TARGETS = (list(fpga.FPGA_TARGETS) + SC_TARGETS + SC_LHD_TARGETS + YOSYS_TARGETS
            + TARDIGRADE_TARGETS + LHD_TARGETS + ["lhd"] + STA_TARGETS)
 
 
@@ -119,7 +120,7 @@ def run_one(design_cls, target=None, group="", options="", builddir="build",
                            stop, timeout, lintonly=lintonly)
             metrics = {} if lintonly else read_metrics(name, FPGA_METRICS,
                                                        builddir)
-        elif target in asic.SC_TARGETS:
+        elif target in asic.SC_TARGETS or target in asic.SC_LHD_TARGETS:
             asic._run_scflow(design, target, group, cache_root, builddir, quiet,
                              start, stop, timeout, clk, lintonly=lintonly)
             metrics = {} if lintonly else read_metrics(name, ASIC_METRICS,
